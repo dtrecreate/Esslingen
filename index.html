@@ -102,6 +102,7 @@ function texture(draw, repeat) {
   const t = new THREE.CanvasTexture(cv);
   t.wrapS = t.wrapT = THREE.RepeatWrapping;
   t.repeat.set(repeat, repeat);
+  t.anisotropy = 8;
   t.colorSpace = THREE.SRGBColorSpace;
   return t;
 }
@@ -502,13 +503,27 @@ const sky = document.createElement('canvas'); sky.width = 4; sky.height = 256;
 const sg = sky.getContext('2d'), grad = sg.createLinearGradient(0, 0, 0, 256);
 grad.addColorStop(0, '#4f86c6'); grad.addColorStop(0.55, '#d8e6ee'); grad.addColorStop(1, '#d8e6ee');
 sg.fillStyle = grad; sg.fillRect(0, 0, 4, 256);
+sky.width = 1024; sky.height = 512;
+const full = sg.createLinearGradient(0, 0, 0, 512);
+full.addColorStop(0, '#3f76b8'); full.addColorStop(0.6, '#cfe0ec'); full.addColorStop(1, '#e8e4da');
+sg.fillStyle = full; sg.fillRect(0, 0, 1024, 512);
+for (let i = 0; i < 260; i++) {
+  const cx = Math.random() * 1024, cy = 40 + Math.random() * 200, r = 10 + Math.random() * 35;
+  const puff = sg.createRadialGradient(cx, cy, 0, cx, cy, r);
+  puff.addColorStop(0, 'rgba(255,255,255,0.35)'); puff.addColorStop(1, 'rgba(255,255,255,0)');
+  sg.fillStyle = puff; sg.fillRect(cx - r, cy - r, r * 2, r * 2);
+}
 scene.background = new THREE.CanvasTexture(sky);
 scene.background.colorSpace = THREE.SRGBColorSpace;
 scene.fog.color.set(0xcddde8);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
-sun.intensity = 2.2;
+sun.intensity = 3.2;
+sun.color.set(0xffe2b8);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+scene.traverse(o => { if (o.isHemisphereLight) { o.intensity = 1.6; o.color.set(0xcfe0ff); o.groundColor.set(0x8a7258); } });
 sun.castShadow = true;
 sun.shadow.mapSize.set(2048, 2048);
 Object.assign(sun.shadow.camera, { left: -70, right: 70, top: 70, bottom: -70, far: 500 });
@@ -614,7 +629,7 @@ renderer.setAnimationLoop(() => {
   jumpY = Math.max(0, jumpY + jumpSpeed * dt);
   if (jumpY === 0) jumpSpeed = 0;
   avatar.position.y = pos.y + (driving ? 0 : jumpY);
-  sun.position.set(pos.x + 60, pos.y + 110, pos.z + 40);
+  sun.position.set(pos.x + 90, pos.y + 80, pos.z + 50);
   sun.target.position.copy(pos);
   drawMap();
   if (f || s) avatar.rotation.y = Math.atan2(-dx, -dz);
