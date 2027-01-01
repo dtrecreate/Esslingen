@@ -54,8 +54,8 @@ const status = document.getElementById('status');
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xbcd6e8);
-scene.fog = new THREE.Fog(0xbcd6e8, 150, 600);
-const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.1, 1500);
+scene.fog = new THREE.Fog(0xbcd6e8, 200, 900);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.3, 950);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(innerWidth, innerHeight);
 document.body.appendChild(renderer.domElement);
@@ -246,9 +246,9 @@ function addBuilding(el) {
 
 const streetMat = new THREE.MeshLambertMaterial({ map: cobbles(2) });
 const waterMat = new THREE.MeshPhongMaterial({ color: 0x4d6b52, shininess: 90, specular: 0x99bbcc });
-ground.material = new THREE.MeshLambertMaterial({ color: 0xc8c2b4, map: cobbles(500) });
+ground.material = new THREE.MeshLambertMaterial({ color: 0xc8c2b4, map: cobbles(1100) });
 const quay = lambert(0x9a8466);
-const box = new THREE.BoxGeometry(1, 1, 1);
+const box = new THREE.BoxGeometry(1, 1, 1), longBox = new THREE.BoxGeometry(1, 1, 1, 12, 1, 1);
 const trunk = new THREE.CylinderGeometry(0.2, 0.3, 2), crown = new THREE.SphereGeometry(1.6, 8, 6);
 const bark = lambert(0x6b4a35), leaves = lambert(0x4f7a3a);
 
@@ -256,13 +256,13 @@ function ribbon(el, width, y, mat) {
   const pts = el.geometry.map(toXZ);
   for (let i = 1; i < pts.length; i++) {
     const [ax, az] = pts[i - 1], [bx, bz] = pts[i];
-    const m = new THREE.Mesh(box, mat);
+    const m = new THREE.Mesh(longBox, mat);
     m.scale.set(Math.hypot(bx - ax, bz - az) + width / 4, 0.1, width);
     m.position.set((ax + bx) / 2, y, (az + bz) / 2);
     m.rotation.y = -Math.atan2(bz - az, bx - ax);
     scene.add(m);
     if (mat === waterMat) for (const side of [-1, 1]) {   // Ufermauern
-      const w = new THREE.Mesh(box, quay);
+      const w = new THREE.Mesh(longBox, quay);
       w.scale.set(Math.hypot(bx - ax, bz - az), 0.9, 0.6);
       w.position.copy(m.position); w.rotation.copy(m.rotation);
       w.translateZ(side * width / 2); w.position.y = 0.45;
@@ -280,6 +280,7 @@ const names = [];   // für das Ortsschild
 
 function addArea(el, mat, y) {
   const pts = el.geometry.map(toXZ);
+  if (pts.some(([x, z]) => hill(x, z) > 0)) return;
   const g = new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, z]) => new THREE.Vector2(x, -z))));
   g.rotateX(-Math.PI / 2);
   const m = new THREE.Mesh(g, mat); m.position.y = y; scene.add(m);
@@ -292,7 +293,8 @@ function addWay(el) {
   if (t.tunnel) return;
   remember(el);
   const closed = el.geometry[0].lat === el.geometry.at(-1).lat && el.geometry[0].lon === el.geometry.at(-1).lon;
-  if (closed && (t.area === 'yes' || t.place === 'square')) addArea(el, pavedMat, 0.06);
+  if (t.railway) ribbon(el, 3, 0.08, iron);
+  else if (closed && (t.area === 'yes' || t.place === 'square')) addArea(el, pavedMat, 0.06);
   else if (['footway', 'path', 'steps', 'cycleway'].includes(t.highway)) ribbon(el, 2, 0.09, pathMat);
   else if (t.highway === 'pedestrian') ribbon(el, 6, 0.07, streetMat);
   else if (t.highway) {
@@ -363,11 +365,92 @@ function inside(x, z, poly) {
   }
   return hit;
 }
-const blocked = (x, z) => footprints.some(p => inside(x, z, p));
+const grid = new Map();
+let indexed = 0;
+function blocked(x, z) {
+  for (; indexed < footprints.length; indexed++) {
+    const p = footprints[indexed], xs = p.map(q => q[0]), zs = p.map(q => q[1]);
+    for (let i = Math.floor(Math.min(...xs) / 50); i <= Math.floor(Math.max(...xs) / 50); i++)
+      for (let j = Math.floor(Math.min(...zs) / 50); j <= Math.floor(Math.max(...zs) / 50); j++) {
+        const key = i + ':' + j;
+        if (!grid.has(key)) grid.set(key, []);
+        grid.get(key).push(p);
+      }
+  }
+  return (grid.get(Math.floor(x / 50) + ':' + Math.floor(z / 50)) || []).some(p => inside(x, z, p));
+}
+
+// Fasst alle festen Teile je Material und 150-m-Feld zusammen, damit es flüssig läuft
+function mergeCity() {
+  scene.updateMatrixWorld(true);
+  const parts = new Map(), old = [];
+  for (const root of [...scene.children]) {
+    if (root === ground || root === person || root === car || root.isInstancedMesh || !(root.isMesh || root.isGroup)) continue;
+    root.traverse(o => {
+      if (!o.isMesh) return;
+      const g = o.geometry.index ? o.geometry.toNonIndexed() : o.geometry.clone();
+      g.applyMatrix4(o.matrixWorld);
+      const p = g.attributes.position;
+      for (let i = 0; i < p.count; i++) p.setY(i, p.getY(i) + hill(p.getX(i), p.getZ(i)));
+      g.computeBoundingBox();
+      const b = g.boundingBox;
+      const key = o.material.uuid + ':' + Math.floor(b.min.x / 150) + ':' + Math.floor(b.min.z / 150);
+      if (!parts.has(key)) parts.set(key, { mat: o.material, list: [] });
+      parts.get(key).list.push(g);
+    });
+    old.push(root);
+  }
+  scene.remove(...old);
+  for (const { mat, list } of parts.values()) {
+    const merged = new THREE.BufferGeometry();
+    for (const [name, size] of [['position', 3], ['normal', 3], ['uv', 2]]) {
+      const data = new Float32Array(list.reduce((n, g) => n + g.attributes.position.count, 0) * size);
+      let at = 0;
+      for (const g of list) {
+        if (g.attributes[name]) data.set(g.attributes[name].array, at);
+        at += g.attributes.position.count * size;
+      }
+      merged.setAttribute(name, new THREE.BufferAttribute(data, size));
+    }
+    scene.add(new THREE.Mesh(merged, mat));
+  }
+}
+
+// Vereinfachter Burghang: 0 m in der Altstadt, 70 m oben
+function hill(x, z) {
+  const t = Math.min(1, Math.max(0, (-z - 110) / 280));
+  return 70 * t * t * (3 - 2 * t);
+}
+{
+  const g = new THREE.PlaneGeometry(5200, 5200, 400, 400);
+  g.rotateX(-Math.PI / 2);
+  const p = g.attributes.position, colors = [];
+  for (let i = 0; i < p.count; i++) {
+    const h = hill(p.getX(i), p.getZ(i));
+    p.setY(i, h - 0.1);
+    colors.push(...(h > 1 && h < 69 ? [0.35, 0.55, 0.2] : [1, 1, 1]));
+  }
+  g.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+  g.computeVertexNormals();
+  ground.geometry = g;
+  ground.rotation.x = 0;
+  ground.material.vertexColors = true;
+}
+function addVines() {
+  const vines = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 1, 0.5), lambert(0x5d7f2c), 12000);
+  const m = new THREE.Matrix4();
+  let n = 0;
+  for (let z = -140; z > -370; z -= 5)
+    for (let x = -1900; x < 150 && n < 12000; x += 3.2)
+      if (!blocked(x, z) && !names.some(p => (p[0] - x) ** 2 + (p[1] - z) ** 2 < 64))
+        vines.setMatrixAt(n++, m.makeTranslation(x, hill(x, z) + 0.4, z));
+  vines.count = n;
+  scene.add(vines);
+}
 
 async function load() {
-  const area = `(around:${RADIUS},${LAT},${LON})`;
-  const query = `[out:json][timeout:25];(way["building"]${area};way["highway"]${area};way["place"="square"]${area};way["leisure"~"park|garden"]${area};way["landuse"~"grass|meadow|vineyard"]${area};node["highway"="street_lamp"]${area};node["amenity"~"bench|waste_basket|fountain"]${area};way["waterway"~"river|canal|stream"]${area};node["natural"="tree"]${area};);out geom;`;
+  const area = '(48.7320,9.2760,48.7520,9.3300)';   // Süd, West, Nord, Ost
+  const query = `[out:json][timeout:180][maxsize:268435456];(way["building"]${area};way["highway"]${area};way["railway"="rail"]${area};way["place"="square"]${area};way["leisure"~"park|garden"]${area};way["landuse"~"grass|meadow|vineyard"]${area};node["highway"="street_lamp"]${area};node["amenity"~"bench|waste_basket|fountain"]${area};way["waterway"~"river|canal|stream"]${area};node["natural"="tree"]${area};);out geom;`;
   const servers = ['https://overpass-api.de/api/interpreter',
                    'https://overpass.kumi.systems/api/interpreter'];
   for (const url of servers) {
@@ -385,6 +468,10 @@ async function load() {
         } else if (t.leisure || t.landuse) addArea(el, grassMat, 0.04);
         else addWay(el);
       }
+      status.textContent = 'Baue die Stadt …';
+      await new Promise(r => setTimeout(r, 30));
+      mergeCity();
+      addVines();
       enableShadows();
       status.textContent = `${footprints.length} Gebäude geladen.`;
       return;
@@ -514,18 +601,20 @@ renderer.setAnimationLoop(() => {
   if (moving) step += dt * (keys.ShiftLeft ? 13 : 8);
   for (const [limb, dir] of limbs) limb.rotation.x = moving ? Math.sin(step) * 0.6 * dir : 0;
   const avatar = driving ? car : person;
+  pos.y = hill(pos.x, pos.z);
   avatar.position.copy(pos);
   if (keys.Space && jumpY === 0 && !driving) jumpSpeed = 5;
   jumpSpeed -= 14 * dt;
   jumpY = Math.max(0, jumpY + jumpSpeed * dt);
   if (jumpY === 0) jumpSpeed = 0;
-  avatar.position.y = driving ? 0 : jumpY;
-  sun.position.set(pos.x + 60, 110, pos.z + 40);
+  avatar.position.y = pos.y + (driving ? 0 : jumpY);
+  sun.position.set(pos.x + 60, pos.y + 110, pos.z + 40);
   sun.target.position.copy(pos);
   drawMap();
   if (f || s) avatar.rotation.y = Math.atan2(-dx, -dz);
   const dist = driving ? 11 : 5;
   camera.position.set(pos.x + Math.sin(yaw) * dist, Math.max(1, 2.8 - pitch * dist), pos.z + Math.cos(yaw) * dist);
+  camera.position.y = Math.max(camera.position.y + pos.y, hill(camera.position.x, camera.position.z) + 1);
   camera.rotation.set(pitch - 0.15, yaw, 0);
   renderer.render(scene, camera);
 });
@@ -545,7 +634,7 @@ addEventListener('keydown', e => {
 });
 let stop = 0;
 on('travel', () => {
-  const places = [...new Set(names.map(n => n[2]))].filter(n => /platz|markt/i.test(n));
+  const places = [...new Set(names.map(n => n[2]))].filter(n => /platz|markt|burg/i.test(n));
   if (!places.length) { note.textContent = 'Noch keine Orte geladen.'; return; }
   const name = places[stop++ % places.length];
   const [x, z] = names.find(n => n[2] === name);
