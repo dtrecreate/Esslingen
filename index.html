@@ -32,6 +32,7 @@
 
 <canvas id="map" width="180" height="180" style="position:fixed;right:12px;top:12px;border-radius:50%;border:4px solid #f3ead9;background:#a9b58a"></canvas>
 <div id="place" style="position:fixed;left:50%;top:12px;transform:translateX(-50%);padding:8px 22px;border-radius:24px;background:#f3ead9;color:#17351f;font-weight:bold;font-size:18px;white-space:nowrap">Esslingen</div>
+<div id="lifeStatus" style="position:fixed;right:14px;top:210px;padding:7px 11px;border-radius:10px;background:#17351fdd;color:#f3ead9;font:12px/1.4 system-ui">Leben wird geladen …</div>
 <div style="position:fixed;left:12px;bottom:12px;padding:8px 14px;border-radius:12px;background:#17351fdd;color:#f3ead9">W A S D laufen · Umschalt rennen · Leertaste springen · E Auto · Maus ziehen umsehen</div>
 <button id="pause">P · Menü</button>
 <dialog id="menu">
@@ -62,6 +63,11 @@ scene.fog = new THREE.Fog(0xbcd6e8, 200, 900);
 const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.3, 950);
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 document.body.appendChild(renderer.domElement);
 
 scene.add(new THREE.HemisphereLight(0xffffff, 0x665544, 2));
@@ -462,82 +468,248 @@ function addVines() {
   scene.add(vines);
 }
 
-// Leben in der Stadt: Passanten, Autos und Tauben nur in der Nähe der Figur
+// Lebendige Stadt: lokale Simulation mit Passanten, Verkehr und Tauben.
+// Die Figuren sind prozedural erzeugte Spiel-NPCs, keine echten Live-Verkehrsdaten.
 let ready = false, near = { walk: [], drive: [] }, nextScan = 0;
 const agents = [];
 const pick = list => list[Math.floor(Math.random() * list.length)];
+const pedestrianColors = [0x9b3d2a, 0x2f5a3d, 0xd9a227, 0x555a66, 0xd8d2c4, 0x6a3d7a, 0x315d86, 0x8c5c3c];
+const vehicleColors = [0x1f3f8f, 0xdddddd, 0x222222, 0x777d85, 0xc4281c, 0x2f6a4a, 0xb9a16b];
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
 function repaint(obj, from, color) {
-  const mat = lambert(color);
-  obj.traverse(o => { if (o.isMesh && o.material.color.getHex() === from) o.material = mat; });
+  obj.traverse(o => {
+    if (!o.isMesh || !o.material || !o.material.color) return;
+    if (o.material.color.getHex() === from) {
+      o.material = o.material.clone();
+      o.material.color.setHex(color);
+    }
+  });
+}
+function makePedestrian(index) {
+  const obj = person.clone(true);
+  obj.visible = false;
+  const scale = 0.88 + Math.random() * 0.22;
+  obj.scale.setScalar(scale);
+  repaint(obj, shirt.color.getHex(), pick(pedestrianColors));
+  const joints = obj.children.filter(c => c.isGroup);
+  return {
+    obj, kind: 'walk', speed: 0.75 + Math.random() * 0.65,
+    phase: Math.random() * Math.PI * 2, pause: Math.random() * 2,
+    joints, bob: Math.random() * 6, route: null, routeIndex: 0,
+    t: 0, dir: 1, side: (Math.random() - 0.5) * 1.1,
+    personalSpace: 1.2 + Math.random() * 1.2, id: index
+  };
+}
+function makeVehicle(index) {
+  const obj = car.clone(true);
+  obj.visible = false;
+  repaint(obj, 0xc4281c, pick(vehicleColors));
+  return {
+    obj, kind: 'drive', speed: 5.5 + Math.random() * 5.5,
+    route: null, routeIndex: 0, t: 0, dir: 1,
+    lane: (Math.random() < 0.5 ? -1 : 1) * (1.25 + Math.random() * 0.35),
+    wait: Math.random() * 2, id: index
+  };
 }
 function createLife() {
-  for (let i = 0; i < 22; i++) {
-    const obj = person.clone(); obj.visible = true;
-    repaint(obj, shirt.color.getHex(), pick([0x9b3d2a, 0x2f5a3d, 0xd9a227, 0x555a66, 0xd8d2c4, 0x6a3d7a]));
-    obj.scale.setScalar(0.9 + Math.random() * 0.15);
-    agents.push({ obj, kind: 'walk', speed: 1 + Math.random() * 0.8, phase: Math.random() * 6 });
+  // Pooling: Figuren werden wiederverwendet statt laufend neu erzeugt.
+  for (let i = 0; i < 34; i++) {
+    const a = makePedestrian(i);
+    agents.push(a); scene.add(a.obj);
   }
-  for (let i = 0; i < 12; i++) {
-    const obj = car.clone(); obj.visible = true;
-    repaint(obj, 0xc4281c, pick([0x1f3f8f, 0xdddddd, 0x222222, 0x777d85, 0xc4281c, 0x2f6a4a]));
-    agents.push({ obj, kind: 'drive', speed: 6 + Math.random() * 4 });
+  for (let i = 0; i < 18; i++) {
+    const a = makeVehicle(i);
+    agents.push(a); scene.add(a.obj);
   }
-  for (const a of agents) { a.obj.visible = false; scene.add(a.obj); }
+}
+function scan() {
+  const limit2 = 190 * 190;
+  const local = lines.filter(l => l.pts.some(([x, z]) =>
+    (x - pos.x) ** 2 + (z - pos.z) ** 2 < limit2));
+  near = {
+    walk: local.filter(l => l.mat === pathMat || l.mat === streetMat),
+    drive: local.filter(l => l.mat === lambertRoad)
+  };
+}
+function chooseRoute(a) {
+  const pool = near[a.kind];
+  if (!pool.length) {
+    a.route = null;
+    a.obj.visible = false;
+    return;
+  }
+  // Bevorzuge eine Strecke in der Nähe der aktuellen Position.
+  const candidates = pool.filter(l => l.pts.length > 1);
+  a.route = pick(candidates);
+  a.routeIndex = Math.floor(Math.random() * (a.route.pts.length - 1));
+  a.t = Math.random();
+  a.dir = Math.random() < 0.5 ? 1 : -1;
+  a.obj.visible = true;
+}
+function routePosition(a, dt) {
+  const pts = a.route.pts;
+  const i = a.routeIndex;
+  const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+  const len = Math.max(0.01, Math.hypot(bx - ax, bz - az));
+  const ux = (bx - ax) / len, uz = (bz - az) / len;
+  const signedX = ux * a.dir, signedZ = uz * a.dir;
+  const offset = a.kind === 'drive' ? a.lane : a.side;
+  const x = ax + (bx - ax) * a.t - uz * offset;
+  const z = az + (bz - az) * a.t + ux * offset;
+  return { x, z, ux: signedX, uz: signedZ, len };
+}
+function updatePedestrian(a, dt, time) {
+  if (a.pause > 0) {
+    a.pause -= dt;
+    a.obj.position.y = hill(a.obj.position.x, a.obj.position.z) + Math.sin(time * 2 + a.bob) * 0.025;
+    return;
+  }
+  const p = routePosition(a, dt);
+  // Kurze Pausen an zufälligen Stellen simulieren Schaufensterblicke und Gespräche.
+  a.t += a.dir * a.speed * dt / p.len;
+  if (a.t > 1 || a.t < 0) {
+    const next = a.routeIndex + a.dir;
+    if (next < 0 || next > a.route.pts.length - 2) {
+      a.dir *= -1;
+      a.t = clamp(a.t, 0, 1);
+      if (Math.random() < 0.35) a.pause = 0.5 + Math.random() * 2.2;
+    } else {
+      a.routeIndex = next;
+      a.t = a.dir > 0 ? 0 : 1;
+    }
+  }
+  const q = routePosition(a, dt);
+  a.obj.position.set(q.x, hill(q.x, q.z) + Math.abs(Math.sin(time * 8 * a.speed + a.bob)) * 0.035, q.z);
+  a.obj.rotation.y = Math.atan2(-q.ux, -q.uz);
+  a.phase += dt * a.speed * 5;
+  a.joints.forEach((joint, k) => {
+    joint.rotation.x = Math.sin(a.phase + (k % 2) * Math.PI) * (k % 2 ? 0.48 : 0.32);
+  });
+}
+function updateVehicle(a, dt) {
+  const p = routePosition(a, dt);
+  // Einfache Abstandsregel: Fahrzeuge bremsen, wenn der Spieler direkt davor steht.
+  const dx = pos.x - p.x, dz = pos.z - p.z;
+  const inFront = dx * p.ux + dz * p.uz > 0;
+  const playerNear = dx * dx + dz * dz < 11 * 11 && inFront;
+  const speedFactor = playerNear ? 0 : 1;
+  a.t += a.dir * a.speed * speedFactor * dt / p.len;
+  if (a.t > 1 || a.t < 0) {
+    const next = a.routeIndex + a.dir;
+    if (next < 0 || next > a.route.pts.length - 2) {
+      a.dir *= -1;
+      a.t = clamp(a.t, 0, 1);
+    } else {
+      a.routeIndex = next;
+      a.t = a.dir > 0 ? 0 : 1;
+    }
+  }
+  const q = routePosition(a, dt);
+  a.obj.position.set(q.x, hill(q.x, q.z), q.z);
+  a.obj.rotation.y = Math.atan2(-q.ux, -q.uz);
+  // Räder drehen, sofern das Fahrzeugmodell entsprechend benannte Meshes besitzt.
+  a.obj.traverse(o => {
+    if (o.isMesh && o.name === 'trafficWheel') o.rotation.x += a.speed * dt / 0.34;
+  });
 }
 const pigeons = [];
-for (let i = 0; i < 14; i++) {
-  const bird = new THREE.Mesh(new THREE.SphereGeometry(0.13, 8, 6), new THREE.MeshLambertMaterial({ color: 0x8a8f99 }));
-  bird.scale.set(0.8, 0.8, 1.4);
-  bird.userData.home = [(Math.random() - 0.5) * 30, (Math.random() - 0.5) * 30];
-  pigeons.push(bird); scene.add(bird);
+function createPigeon() {
+  const bird = new THREE.Group();
+  const grey = lambert(0x858b92), darkGrey = lambert(0x555d66), eye = new THREE.MeshBasicMaterial({ color: 0x111111 });
+  add(bird, new THREE.SphereGeometry(0.18, 10, 8), grey, 0, 0.22, 0).scale.set(0.8, 0.8, 1.25);
+  add(bird, new THREE.SphereGeometry(0.105, 10, 8), grey, 0, 0.34, -0.17);
+  add(bird, new THREE.ConeGeometry(0.045, 0.13, 6), lambert(0xb77a37), 0, 0.32, -0.29).rotation.x = -Math.PI / 2;
+  for (const side of [-1, 1]) {
+    const wing = add(bird, new THREE.SphereGeometry(0.085, 8, 6), darkGrey, side * 0.14, 0.24, 0.02);
+    wing.scale.set(1.7, 0.35, 1.05);
+    wing.name = 'pigeonWing';
+    add(bird, new THREE.SphereGeometry(0.025, 6, 6), eye, side * 0.07, 0.37, -0.24);
+    const leg = add(bird, new THREE.CylinderGeometry(0.012, 0.012, 0.12, 5), lambert(0xb77a37), side * 0.055, 0.08, 0.02);
+    leg.rotation.z = 0.12;
+  }
+  bird.userData = {
+    home: [pos.x + (Math.random() - 0.5) * 34, pos.z + (Math.random() - 0.5) * 34],
+    target: null, velocity: new THREE.Vector3(), state: 'peck',
+    timer: Math.random() * 4, phase: Math.random() * 6
+  };
+  return bird;
 }
-// Vögel erst nach dem Zusammenfassen der Stadt wieder dazunehmen
-for (const b of pigeons) scene.remove(b);
-
-function scan() {
-  const close = l => l.pts.some(([x, z]) => (x - pos.x) ** 2 + (z - pos.z) ** 2 < 120 * 120);
-  const local = lines.filter(close);
-  near = { walk: local.filter(l => l.mat === pathMat || l.mat === streetMat), drive: local.filter(l => l.mat === lambertRoad) };
+function updatePigeons(dt, time) {
+  for (const b of pigeons) {
+    const d = b.userData;
+    d.timer -= dt;
+    const dx = pos.x - b.position.x, dz = pos.z - b.position.z;
+    const playerDistance = Math.hypot(dx, dz);
+    if (playerDistance < 8 && d.state !== 'fly') {
+      d.state = 'fly';
+      d.timer = 1.1 + Math.random() * 1.2;
+      d.target = new THREE.Vector3(
+        b.position.x - dx * 2 + (Math.random() - 0.5) * 18,
+        hill(b.position.x, b.position.z) + 3 + Math.random() * 3,
+        b.position.z - dz * 2 + (Math.random() - 0.5) * 18
+      );
+    }
+    if (d.state === 'fly') {
+      if (!d.target || d.timer <= 0) {
+        d.state = 'land';
+        d.timer = 0.5;
+      } else {
+        b.position.lerp(d.target, Math.min(1, dt * 1.8));
+        b.position.y += Math.sin(time * 18 + d.phase) * dt * 0.45;
+        b.rotation.y = Math.atan2(-dx, -dz);
+        b.traverse(o => {
+          if (o.name === 'pigeonWing') o.rotation.z = Math.sin(time * 24 + d.phase) * 0.65;
+        });
+      }
+    } else {
+      if (d.state === 'land' && d.timer <= 0) {
+        d.state = 'peck';
+        d.home = [pos.x + (Math.random() - 0.5) * 45, pos.z + (Math.random() - 0.5) * 45];
+      }
+      const [hx, hz] = d.home;
+      const vx = hx - b.position.x, vz = hz - b.position.z;
+      if (Math.hypot(vx, vz) > 1.5) {
+        b.position.x += vx * dt * 0.45;
+        b.position.z += vz * dt * 0.45;
+      }
+      b.position.y = hill(b.position.x, b.position.z) + 0.12 + Math.max(0, Math.sin(time * 3 + d.phase)) * 0.025;
+      b.rotation.y = Math.atan2(-vx, -vz);
+    }
+    if (b.position.distanceTo(pos) > 65) {
+      b.position.set(pos.x + (Math.random() - 0.5) * 35, hill(pos.x, pos.z) + 0.15, pos.z + (Math.random() - 0.5) * 35);
+      d.home = [b.position.x, b.position.z];
+      d.state = 'peck';
+    }
+  }
 }
 function updateLife(dt, time) {
   if (!ready) return;
-  if (!agents.length) { createLife(); scene.add(...pigeons); }
-  if (time > nextScan) { nextScan = time + 2; scan(); }
+  if (!agents.length) {
+    createLife();
+    for (let i = 0; i < 18; i++) {
+      const b = createPigeon();
+      pigeons.push(b);
+      scene.add(b);
+    }
+  }
+  if (time > nextScan) {
+    nextScan = time + 2.5;
+    scan();
+  }
   for (const a of agents) {
-    const far = a.obj.position.distanceToSquared(pos) > 160 * 160;
-    if (!a.line || far) {
-      const list = near[a.kind].length ? near[a.kind] : a.kind === 'walk' ? near.drive : [];
-      if (!list.length) { a.obj.visible = false; a.line = null; continue; }
-      a.line = pick(list); a.i = Math.floor(Math.random() * (a.line.pts.length - 1));
-      a.t = Math.random(); a.dir = Math.random() < 0.5 ? 1 : -1; a.obj.visible = true;
-    }
-    const p = a.line.pts, [ax, az] = p[a.i], [bx, bz] = p[a.i + 1];
-    const len = Math.hypot(bx - ax, bz - az) || 1, ux = (bx - ax) / len * a.dir, uz = (bz - az) / len * a.dir;
-    const side = a.kind === 'drive' ? 1.5 : 0.5;
-    const x = ax + (bx - ax) * a.t - uz * side, z = az + (bz - az) * a.t + ux * side;
-    const dx = pos.x - x, dz = pos.z - z;
-    const waiting = a.kind === 'drive' && dx * dx + dz * dz < 49 && dx * ux + dz * uz > 0;   // Auto bremst für dich
-    if (!waiting) a.t += a.dir * a.speed * dt / len;
-    if (a.t > 1 || a.t < 0) {
-      const next = a.i + a.dir;
-      if (next < 0 || next > p.length - 2) { a.dir *= -1; a.t = Math.min(1, Math.max(0, a.t)); }
-      else { a.i = next; a.t = a.dir > 0 ? 0 : 1; }
-    }
-    a.obj.position.set(x, hill(x, z), z);
-    a.obj.rotation.y = Math.atan2(-ux, -uz);
-    if (a.kind === 'walk') {
-      a.phase += dt * a.speed * 5;
-      a.obj.children.filter(c => c.isGroup).forEach((limb, k) => limb.rotation.x = Math.sin(a.phase) * 0.5 * limbs[k][1]);
-    }
+    const tooFar = a.obj.position.distanceToSquared(pos) > 230 * 230;
+    if (!a.route || tooFar || !a.obj.visible) chooseRoute(a);
+    if (!a.route) continue;
+    if (a.kind === 'walk') updatePedestrian(a, dt, time);
+    else updateVehicle(a, dt);
   }
-  for (const b of pigeons) {
-    let [hx, hz] = b.userData.home;
-    if ((hx - pos.x) ** 2 + (hz - pos.z) ** 2 > 45 * 45 || (hx - pos.x) ** 2 + (hz - pos.z) ** 2 < 4)
-      b.userData.home = [hx, hz] = [pos.x + (Math.random() - 0.5) * 60, pos.z + (Math.random() - 0.5) * 60];
-    b.position.set(hx, hill(hx, hz) + 0.15 + Math.max(0, Math.sin(time * 5 + hx)) * 0.05, hz);
-  }
+  updatePigeons(dt, time);
+  const walking = agents.filter(a => a.kind === 'walk' && a.obj.visible).length;
+  const drivingCount = agents.filter(a => a.kind === 'drive' && a.obj.visible).length;
+  const hud = document.getElementById('lifeStatus');
+  if (hud) hud.textContent = `Passanten ${walking} · Autos ${drivingCount} · Tauben ${pigeons.length}`;
 }
-
 async function load() {
   const area = '(48.7320,9.2760,48.7520,9.3300)';   // Süd, West, Nord, Ost
   const query = `[out:json][timeout:180][maxsize:268435456];(way["building"]${area};way["highway"]${area};way["railway"="rail"]${area};way["place"="square"]${area};way["leisure"~"park|garden"]${area};way["landuse"~"grass|meadow|vineyard"]${area};node["highway"~"street_lamp|traffic_signals|bus_stop"]${area};node["amenity"~"bench|waste_basket|fountain"]${area};way["waterway"~"river|canal|stream"]${area};node["natural"="tree"]${area};);out geom;`;
@@ -575,7 +747,7 @@ const keys = {};
 addEventListener('keydown', e => keys[e.code] = true);
 addEventListener('keyup', e => keys[e.code] = false);
 let yaw = 0, pitch = 0, drag = false;
-renderer.domElement.addEventListener('pointerdown', () => drag = true);
+renderer.domElement.addEventListener('pointerdown', e => { drag = true; renderer.domElement.setPointerCapture?.(e.pointerId); });
 addEventListener('pointerup', () => drag = false);
 addEventListener('pointermove', e => {
   if (!drag) return;
@@ -640,6 +812,11 @@ addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.08;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 });
 
 function part(parent, w, h, d, color, x, y, z) {
@@ -678,9 +855,22 @@ for (const side of [-1, 1]) {
   limbs.push([arm, -side], [leg, side]);
 }
 let step = 0;
-part(car, 1.9, 0.6, 4, 0xc4281c, 0, 0.7, 0);
-part(car, 1.7, 0.6, 2, 0x9fc4dd, 0, 1.3, 0.3);
-for (const x of [-0.95, 0.95]) for (const z of [-1.4, 1.4]) part(car, 0.3, 0.7, 0.7, 0x222222, x, 0.35, z);
+// Kompakter Pkw mit Karosserie, Scheiben, Scheinwerfern und drehbaren Rädern.
+part(car, 1.92, 0.58, 4.25, 0xc4281c, 0, 0.72, 0);
+part(car, 1.66, 0.62, 2.12, 0x9fc4dd, 0, 1.27, 0.22);
+part(car, 1.72, 0.12, 1.95, 0x222b32, 0, 1.58, 0.22);
+for (const x of [-0.73, 0.73]) {
+  part(car, 0.06, 0.38, 0.92, 0x263b48, x, 1.28, 0.22);
+  part(car, 0.12, 0.18, 0.32, 0xffe6a3, x * 1.2, 0.82, -2.13);
+  part(car, 0.12, 0.18, 0.32, 0xd72b20, x * 1.2, 0.82, 2.13);
+}
+for (const x of [-0.98, 0.98]) for (const z of [-1.38, 1.38]) {
+  const wheel = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 0.22, 14), dark);
+  wheel.name = 'trafficWheel';
+  wheel.rotation.z = Math.PI / 2;
+  wheel.position.set(x, 0.38, z);
+  car.add(wheel);
+}
 car.visible = false;
 scene.add(person, car);
 const pos = new THREE.Vector3();
