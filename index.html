@@ -17,14 +17,17 @@
 <body>
 <div id="info">
   <h1>Esslingen</h1>
-  WASD laufen, Umschalt rennen, Maus ziehen zum Umschauen.
+  WASD bewegen, Umschalt schneller, E Auto an/aus, Leertaste springen, Maus ziehen zum Umschauen.
   <div id="status">Lade Kartendaten …</div>
   <small>Daten © OpenStreetMap-Mitwirkende</small>
 </div>
 
+<canvas id="map" width="180" height="180" style="position:fixed;right:12px;top:12px;border-radius:50%;border:4px solid #f3ead9;background:#a9b58a"></canvas>
+<div id="place" style="position:fixed;left:50%;top:12px;transform:translateX(-50%);padding:8px 22px;border-radius:24px;background:#f3ead9;color:#17351f;font-weight:bold;font-size:18px;white-space:nowrap">Esslingen</div>
+<div style="position:fixed;left:12px;bottom:12px;padding:8px 14px;border-radius:12px;background:#17351fdd;color:#f3ead9">W A S D laufen · Umschalt rennen · Leertaste springen · E Auto · Maus ziehen umsehen</div>
 <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
 <script>
-const LAT = 48.7425, LON = 9.3071, RADIUS = 400;   // Altstadt, Nähe Marktplatz
+const LAT = 48.7425, LON = 9.3071, RADIUS = 600;   // Altstadt, Nähe Marktplatz
 const status = document.getElementById('status');
 
 const scene = new THREE.Scene();
@@ -52,32 +55,281 @@ const toXZ = p => [
 ];
 
 const footprints = [];
+const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+const c = cv.getContext('2d');
+c.fillStyle = '#fff'; c.fillRect(0, 0, 64, 64);
+c.fillStyle = '#6b4a35'; c.fillRect(18, 14, 28, 36);
+c.fillStyle = '#9fc4dd'; c.fillRect(22, 18, 20, 28);
+c.fillStyle = '#6b4a35'; c.fillRect(31, 18, 2, 28); c.fillRect(22, 31, 20, 2);
+const windows = new THREE.CanvasTexture(cv);
+windows.wrapS = windows.wrapT = THREE.RepeatWrapping;
+windows.repeat.set(1 / 3, 1 / 3);
+windows.colorSpace = THREE.SRGBColorSpace;
+const lambert = color => new THREE.MeshLambertMaterial({ color, side: THREE.DoubleSide });
+const roofMats = [0x9b3d2a, 0x7e3325, 0xb0553a, 0x55504d].map(lambert);
 const wallColors = [0xf1e3c6, 0xd9a67e, 0xc9c2b2, 0xe8c9a0, 0xb5654a];
 
+function texture(draw, repeat) {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+  const g = cv.getContext('2d');
+  draw(g);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(repeat, repeat);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+// Fachwerk: ein Feld = 3 x 3 Meter
+const timber = texture(g => {
+  g.fillStyle = '#fff'; g.fillRect(0, 0, 128, 128);
+  g.strokeStyle = '#4a2a1c'; g.lineWidth = 9; g.strokeRect(0, 0, 128, 128);
+  g.beginPath();
+  g.moveTo(0, 128); g.lineTo(36, 0); g.moveTo(128, 128); g.lineTo(92, 0); g.stroke();
+  g.fillStyle = '#4a2a1c'; g.fillRect(40, 30, 48, 70);
+  g.fillStyle = '#8fb3cc'; g.fillRect(46, 36, 36, 58);
+  g.fillStyle = '#fff'; g.fillRect(62, 36, 4, 58); g.fillRect(46, 63, 36, 4);
+}, 1 / 3);
+const cobbles = repeat => texture(g => {
+  g.fillStyle = '#6f685e'; g.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 9; x++) {
+    const l = 55 + (x * 7 + y * 13) % 18;
+    g.fillStyle = `hsl(35,10%,${l}%)`;
+    g.fillRect(x * 16 - (y % 2) * 8 + 1, y * 16 + 1, 14, 14);
+  }
+}, repeat);
+const walls = wallColors.map((color, i) =>
+  new THREE.MeshLambertMaterial({ color, map: i % 2 ? windows : timber }));
+const townHall = new THREE.MeshLambertMaterial({ color: 0xa83224, map: windows });
+const stone = new THREE.MeshLambertMaterial({ color: 0xbfa580 });
+const slate = lambert(0x3f4650);
+
+function solid(geo, mat, x, y, z) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); scene.add(m);
+}
+// Stadtkirche St. Dionys: zwei Türme mit Verbindungsbrücke (Lage vereinfacht)
+function addChurchTowers(pts) {
+  const xs = pts.map(p => p[0]), zs = pts.map(p => p[1]);
+  const x = Math.min(...xs) + (Math.max(...xs) - Math.min(...xs)) * 0.7;
+  const z1 = Math.min(...zs) + 5, z2 = Math.max(...zs) - 5;
+  for (const [z, h] of [[z1, 38], [z2, 34]]) {
+    solid(new THREE.BoxGeometry(8, h, 8), stone, x, h / 2, z);
+    const spire = new THREE.ConeGeometry(6, 18, 8);
+    solid(spire, slate, x, h + 9, z);
+  }
+  solid(new THREE.BoxGeometry(2, 2.5, z2 - z1), bark2, x, 30, (z1 + z2) / 2);
+}
+const bark2 = lambert(0x6b4a35);
+
+// Spitzdach: jede Außenkante läuft zur Gebäudemitte hoch
+function addRoof(pts, height, mat) {
+  const n = pts.length - 1;
+  const cx = pts.slice(0, n).reduce((a, p) => a + p[0], 0) / n;
+  const cz = pts.slice(0, n).reduce((a, p) => a + p[1], 0) / n;
+  const v = [];
+  for (let i = 0; i < n; i++)
+    v.push(pts[i][0], height, pts[i][1], pts[i+1][0], height, pts[i+1][1], cx, height + Math.min(7, Math.max(3, height * 0.6)), cz);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.computeVertexNormals();
+  scene.add(new THREE.Mesh(g, mat));
+}
+
+// Ein Bild = ein Fensterfeld von etwa 3 x 3 Metern
+function facade(kind) {
+  return texture(g => {
+    const r = (color, x, y, w, h) => { g.fillStyle = color; g.fillRect(x, y, w, h); };
+    r('#fff', 0, 0, 128, 128);
+    for (let i = 0; i < 500; i++) r('#0000000c', Math.random() * 128, Math.random() * 128, 2, 2);
+    if (kind === 'shop') {
+      r('#8d7c68', 0, 112, 128, 16); r('#3d2b22', 12, 26, 104, 10);
+      r('#55392a', 16, 40, 40, 72); r('#d9b36a', 48, 78, 4, 6);
+      r('#33444f', 66, 44, 48, 52); r('#9dbbcd', 70, 48, 40, 44);
+    } else {
+      if (kind === 'timber') {
+        g.strokeStyle = '#4a2a1c'; g.lineWidth = 10; g.strokeRect(0, 0, 128, 128);
+        g.beginPath(); g.moveTo(5, 123); g.lineTo(32, 5); g.moveTo(123, 123); g.lineTo(96, 5);
+        g.moveTo(0, 104); g.lineTo(128, 104); g.stroke();
+      }
+      r('#f4efe4', 38, 28, 52, 70); r('#52697a', 44, 34, 40, 58); r('#a9c6d8', 48, 38, 14, 22);
+      r('#f4efe4', 62, 34, 4, 58); r('#f4efe4', 44, 61, 40, 4); r('#7d6a55', 34, 98, 60, 7);
+      if (kind === 'shutter') { r('#2f5a3d', 20, 30, 16, 66); r('#2f5a3d', 92, 30, 16, 66); }
+    }
+  }, 1);
+}
+const kinds = ['timber', 'plain', 'shutter', 'timber'].map(facade), shop = facade('shop');
+const colors = [0xf3e6c8, 0xe3b07a, 0xd8d2c4, 0xefcf7e, 0xc9705a, 0xbcd0c4, 0xf0d2c0];
+const facadeMat = (color, map) => new THREE.MeshLambertMaterial({ color, map, side: THREE.DoubleSide });
+const upperMats = colors.map((c, i) => facadeMat(c, kinds[i % kinds.length]));
+const lowerMats = colors.map(c => facadeMat(c, shop));
+const redUpper = facadeMat(0xa83224, kinds[2]), redLower = facadeMat(0xa83224, shop);
+const stoneUpper = facadeMat(0xbfa580, kinds[1]);
+const tiles = texture(g => {
+  g.fillStyle = '#fff'; g.fillRect(0, 0, 128, 128);
+  g.strokeStyle = '#00000055'; g.lineWidth = 3;
+  for (let y = 0; y < 8; y++) for (let x = 0; x < 9; x++) {
+    g.beginPath(); g.arc(x * 16 - (y % 2) * 8, y * 16 + 6, 8, 0, Math.PI); g.stroke();
+  }
+}, 0.4);
+for (const m of roofMats) m.map = tiles;
+
+function mesh(v, uv, mat) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(v, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.computeVertexNormals();
+  scene.add(new THREE.Mesh(g, mat));
+}
+function addWalls(pts, from, to, rows, mat) {
+  const v = [], uv = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const [ax, az] = pts[i], [bx, bz] = pts[i + 1];
+    const n = Math.max(1, Math.round(Math.hypot(bx - ax, bz - az) / 3));
+    v.push(ax, from, az, bx, from, bz, bx, to, bz, ax, from, az, bx, to, bz, ax, to, az);
+    uv.push(0, 0, n, 0, n, rows, 0, 0, n, rows, 0, rows);
+  }
+  mesh(v, uv, mat);
+}
+
 function addBuilding(el) {
-  const pts = el.geometry.map(toXZ);
-  const tags = el.tags;
-  const height = parseFloat(tags.height) ||
-                 (parseFloat(tags['building:levels']) || 3) * 3;
-  const shape = new THREE.Shape(pts.map(([x, z]) => new THREE.Vector2(x, -z)));
-  const geo = new THREE.ExtrudeGeometry(shape, { depth: height, bevelEnabled: false });
-  geo.rotateX(-Math.PI / 2);
-  const wall = new THREE.MeshLambertMaterial({ color: wallColors[el.id % wallColors.length] });
-  const roof = new THREE.MeshLambertMaterial({ color: 0x8c3b2b });
-  scene.add(new THREE.Mesh(geo, [roof, wall]));
+  const pts = el.geometry.map(toXZ), tags = el.tags, name = tags.name || '';
+  const height = Math.max(3, parseFloat(tags.height) || (parseFloat(tags['building:levels']) || 3) * 3);
+  const i = el.id % colors.length;
+  const church = /Dionys/.test(name), hall = name.includes('Altes Rathaus');
+  const lower = church ? stoneUpper : hall ? redLower : lowerMats[i];
+  const upper = church ? stoneUpper : hall ? redUpper : upperMats[i];
+  addWalls(pts, 0, 3, 1, lower);
+  if (height > 3) addWalls(pts, 3, height, Math.max(1, Math.round((height - 3) / 3)), upper);
+
+  const n = pts.length - 1;
+  const cx = pts.slice(0, n).reduce((a, p) => a + p[0], 0) / n;
+  const cz = pts.slice(0, n).reduce((a, p) => a + p[1], 0) / n;
+  const top = height + Math.min(7, Math.max(3, height * 0.6));
+  const v = [], uv = [];
+  for (let k = 0; k < n; k++) {
+    const [ax, az] = pts[k], [bx, bz] = pts[k + 1];
+    v.push(ax, height, az, bx, height, bz, cx, top, cz);
+    const w = Math.hypot(bx - ax, bz - az);
+    uv.push(0, 0, w, 0, w / 2, 8);
+  }
+  mesh(v, uv, roofMats[el.id % roofMats.length]);
+  if (el.id % 2) {                               // Schornstein
+    const chimney = new THREE.Mesh(box, roofMats[1]);
+    chimney.scale.set(0.6, 1.8, 0.6);
+    chimney.position.set((cx * 2 + pts[0][0]) / 3, (height * 1 + top * 2) / 3 + 0.6, (cz * 2 + pts[0][1]) / 3);
+    scene.add(chimney);
+  }
+  if (/Stadtkirche.*Dionys/.test(name)) addChurchTowers(pts);
   footprints.push(pts);
 }
 
-function addStreet(el) {
+const streetMat = new THREE.MeshLambertMaterial({ map: cobbles(2) });
+const waterMat = new THREE.MeshPhongMaterial({ color: 0x4d6b52, shininess: 90, specular: 0x99bbcc });
+ground.material = new THREE.MeshLambertMaterial({ color: 0xc8c2b4, map: cobbles(500) });
+const quay = lambert(0x9a8466);
+const box = new THREE.BoxGeometry(1, 1, 1);
+const trunk = new THREE.CylinderGeometry(0.2, 0.3, 2), crown = new THREE.SphereGeometry(1.6, 8, 6);
+const bark = lambert(0x6b4a35), leaves = lambert(0x4f7a3a);
+
+function ribbon(el, width, y, mat) {
   const pts = el.geometry.map(toXZ);
-  const mat = new THREE.MeshLambertMaterial({ color: 0x77716a });
   for (let i = 1; i < pts.length; i++) {
     const [ax, az] = pts[i - 1], [bx, bz] = pts[i];
-    const m = new THREE.Mesh(new THREE.BoxGeometry(Math.hypot(bx - ax, bz - az), 0.1, 4), mat);
-    m.position.set((ax + bx) / 2, 0.05, (az + bz) / 2);
+    const m = new THREE.Mesh(box, mat);
+    m.scale.set(Math.hypot(bx - ax, bz - az) + width / 4, 0.1, width);
+    m.position.set((ax + bx) / 2, y, (az + bz) / 2);
     m.rotation.y = -Math.atan2(bz - az, bx - ax);
     scene.add(m);
+    if (mat === waterMat) for (const side of [-1, 1]) {   // Ufermauern
+      const w = new THREE.Mesh(box, quay);
+      w.scale.set(Math.hypot(bx - ax, bz - az), 0.9, 0.6);
+      w.position.copy(m.position); w.rotation.copy(m.rotation);
+      w.translateZ(side * width / 2); w.position.y = 0.45;
+      scene.add(w);
+    }
   }
+}
+
+const leafMats = [0x4f7a3a, 0x648f42, 0x3f6a33].map(color => new THREE.MeshLambertMaterial({ color, flatShading: true }));
+const clump = new THREE.IcosahedronGeometry(1.3, 1);
+const grassMat = lambert(0x6f9a4a), pavedMat = new THREE.MeshLambertMaterial({ map: cobbles(0.25), side: THREE.DoubleSide });
+const pathMat = lambert(0xbdb3a3), kerbMat = lambert(0xd6d0c4), iron = lambert(0x2f3433), wood = lambert(0xb07d46);
+const glow = new THREE.MeshBasicMaterial({ color: 0xfff1b8 });
+const names = [];   // für das Ortsschild
+
+function addArea(el, mat, y) {
+  const pts = el.geometry.map(toXZ);
+  const g = new THREE.ShapeGeometry(new THREE.Shape(pts.map(([x, z]) => new THREE.Vector2(x, -z))));
+  g.rotateX(-Math.PI / 2);
+  const m = new THREE.Mesh(g, mat); m.position.y = y; scene.add(m);
+}
+function remember(el) {
+  if (el.tags.name) for (const p of el.geometry) names.push([...toXZ(p), el.tags.name]);
+}
+function addWay(el) {
+  const t = el.tags;
+  if (t.tunnel) return;
+  remember(el);
+  const closed = el.geometry[0].lat === el.geometry.at(-1).lat && el.geometry[0].lon === el.geometry.at(-1).lon;
+  if (closed && (t.area === 'yes' || t.place === 'square')) addArea(el, pavedMat, 0.06);
+  else if (['footway', 'path', 'steps', 'cycleway'].includes(t.highway)) ribbon(el, 2, 0.09, pathMat);
+  else if (t.highway === 'pedestrian') ribbon(el, 6, 0.07, streetMat);
+  else if (t.highway) {
+    ribbon(el, 7.6, 0.02, kerbMat);
+    ribbon(el, 6, 0.07, lambertRoad);
+  }
+}
+const lambertRoad = lambert(0x55565a);
+
+function piece(group, geo, mat, x, y, z, sx = 1, sy = 1, sz = 1) {
+  const m = new THREE.Mesh(geo, mat);
+  m.position.set(x, y, z); m.scale.set(sx, sy, sz); group.add(m);
+}
+const pole = new THREE.CylinderGeometry(0.07, 0.09, 1, 8), bulb = new THREE.SphereGeometry(0.22, 10, 8);
+const basin = new THREE.CylinderGeometry(2, 2.2, 0.7, 20), pool = new THREE.CylinderGeometry(1.75, 1.75, 0.05, 20);
+function addObject(el) {
+  const [x, z] = toXZ(el), t = el.tags, g = new THREE.Group();
+  g.position.set(x, 0, z);
+  if (t.highway === 'street_lamp') {
+    piece(g, pole, iron, 0, 2, 0, 1, 4, 1); piece(g, bulb, glow, 0, 4.1, 0);
+  } else if (t.amenity === 'bench') {
+    piece(g, box, wood, 0, 0.5, 0, 1.8, 0.08, 0.5); piece(g, box, wood, 0, 0.85, 0.25, 1.8, 0.4, 0.06);
+    for (const dx of [-0.75, 0.75]) piece(g, box, iron, dx, 0.25, 0, 0.1, 0.5, 0.45);
+  } else if (t.amenity === 'waste_basket') {
+    piece(g, pole, iron, 0, 0.45, 0, 3.5, 0.9, 3.5);
+  } else if (t.amenity === 'fountain') {
+    piece(g, basin, stone, 0, 0.35, 0); piece(g, pool, waterMat, 0, 0.72, 0);
+    piece(g, pole, stone, 0, 1.4, 0, 3, 1.8, 3);
+  }
+  scene.add(g);
+}
+// Herbstlaub rund um den Start
+const leafPile = new THREE.InstancedMesh(new THREE.CircleGeometry(0.09, 5), lambert(0xc8912f), 2500);
+const dummy = new THREE.Object3D();
+for (let i = 0; i < 2500; i++) {
+  dummy.position.set((Math.random() - 0.5) * 160, 0.14, (Math.random() - 0.5) * 160);
+  dummy.rotation.set(-Math.PI / 2, 0, Math.random() * 6);
+  dummy.updateMatrix(); leafPile.setMatrixAt(i, dummy.matrix);
+}
+scene.add(leafPile);
+
+function showPlace() {
+  let best = 40 * 40, name = 'Esslingen';
+  for (const [x, z, n] of names) {
+    const d = (x - pos.x) ** 2 + (z - pos.z) ** 2;
+    if (d < best) { best = d; name = n; }
+  }
+  document.getElementById('place').textContent = name;
+}
+setInterval(() => showPlace(), 500);
+
+function addTree(el) {
+  const [x, z] = toXZ(el);
+  const t = new THREE.Mesh(trunk, bark);
+  t.scale.y = 2; t.position.set(x, 2, z); scene.add(t);
+  [[0, 5.2, 0], [1.1, 4.3, 0.4], [-1, 4.5, -0.5], [0.2, 4.1, -1.1], [-0.4, 4.2, 1.1]].forEach(([dx, y, dz], i) => {
+    const k = new THREE.Mesh(clump, leafMats[(el.id + i) % 3]);
+    k.position.set(x + dx, y, z + dz); k.rotation.set(i, i * 2, 0); scene.add(k);
+  });
 }
 
 // Punkt-in-Polygon für die Kollision
@@ -93,7 +345,7 @@ const blocked = (x, z) => footprints.some(p => inside(x, z, p));
 
 async function load() {
   const area = `(around:${RADIUS},${LAT},${LON})`;
-  const query = `[out:json][timeout:25];(way["building"]${area};way["highway"]${area};);out geom;`;
+  const query = `[out:json][timeout:25];(way["building"]${area};way["highway"]${area};way["place"="square"]${area};way["leisure"~"park|garden"]${area};way["landuse"~"grass|meadow|vineyard"]${area};node["highway"="street_lamp"]${area};node["amenity"~"bench|waste_basket|fountain"]${area};way["waterway"~"river|canal|stream"]${area};node["natural"="tree"]${area};);out geom;`;
   const servers = ['https://overpass-api.de/api/interpreter',
                    'https://overpass.kumi.systems/api/interpreter'];
   for (const url of servers) {
@@ -102,9 +354,16 @@ async function load() {
       if (!res.ok) throw new Error(res.status);
       const data = await res.json();
       for (const el of data.elements) {
-        if (el.tags.building) addBuilding(el);
-        else addStreet(el);
+        const t = el.tags;
+        if (el.type === 'node') t.natural === 'tree' ? addTree(el) : addObject(el);
+        else if (t.building) addBuilding(el);
+        else if (t.waterway) {
+          if (!t.tunnel)
+            ribbon(el, t.waterway === 'river' ? 35 : t.waterway === 'canal' ? 15 : 3, 0.1, waterMat);
+        } else if (t.leisure || t.landuse) addArea(el, grassMat, 0.04);
+        else addWay(el);
       }
+      enableShadows();
       status.textContent = `${footprints.length} Gebäude geladen.`;
       return;
     } catch (e) { console.warn(url, e); }
@@ -123,31 +382,133 @@ addEventListener('pointermove', e => {
   yaw -= e.movementX * 0.004;
   pitch = Math.max(-1.2, Math.min(1.2, pitch - e.movementY * 0.004));
 });
+// Himmel mit Verlauf und weiche Schatten
+const sky = document.createElement('canvas'); sky.width = 4; sky.height = 256;
+const sg = sky.getContext('2d'), grad = sg.createLinearGradient(0, 0, 0, 256);
+grad.addColorStop(0, '#4f86c6'); grad.addColorStop(0.55, '#d8e6ee'); grad.addColorStop(1, '#d8e6ee');
+sg.fillStyle = grad; sg.fillRect(0, 0, 4, 256);
+scene.background = new THREE.CanvasTexture(sky);
+scene.background.colorSpace = THREE.SRGBColorSpace;
+scene.fog.color.set(0xcddde8);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+sun.intensity = 2.2;
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+Object.assign(sun.shadow.camera, { left: -70, right: 70, top: 70, bottom: -70, far: 500 });
+sun.shadow.bias = -0.0005;
+sun.shadow.normalBias = 0.05;
+scene.add(sun.target);
+function enableShadows() {
+  scene.traverse(o => { if (o.isMesh) { o.castShadow = o !== ground; o.receiveShadow = true; } });
+}
+
+const mapCtx = document.getElementById('map').getContext('2d');
+function drawMap() {
+  mapCtx.clearRect(0, 0, 180, 180);
+  mapCtx.save();
+  mapCtx.translate(90, 90); mapCtx.rotate(yaw); mapCtx.translate(-pos.x, -pos.z);
+  mapCtx.fillStyle = '#8c6a55';
+  for (const poly of footprints) {
+    if (Math.abs(poly[0][0] - pos.x) > 150 || Math.abs(poly[0][1] - pos.z) > 150) continue;
+    mapCtx.beginPath();
+    poly.forEach(([x, z]) => mapCtx.lineTo(x, z));
+    mapCtx.fill();
+  }
+  mapCtx.restore();
+  mapCtx.fillStyle = '#d6521b';
+  mapCtx.beginPath(); mapCtx.moveTo(90, 80); mapCtx.lineTo(97, 98); mapCtx.lineTo(83, 98); mapCtx.fill();
+}
+let jumpY = 0, jumpSpeed = 0;
+
 addEventListener('resize', () => {
   camera.aspect = innerWidth / innerHeight;
   camera.updateProjectionMatrix();
   renderer.setSize(innerWidth, innerHeight);
 });
 
-camera.position.set(0, 1.7, 0);
+function part(parent, w, h, d, color, x, y, z) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), lambert(color));
+  m.position.set(x, y, z); parent.add(m);
+}
+const person = new THREE.Group(), car = new THREE.Group();
+const skin = lambert(0xe0ac88), shirt = lambert(0x2d4f8a), jeans = lambert(0x2b3550),
+      hair = lambert(0x3b2314), shoe = lambert(0xeeeeee), dark = lambert(0x222222);
+function add(parent, geo, mat, x, y, z) {
+  const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m;
+}
+const capsule = (r, l) => new THREE.CapsuleGeometry(r, l, 6, 12);
+const ball = r => new THREE.SphereGeometry(r, 16, 12);
+// Rumpf und Kopf (die Figur schaut nach -z)
+add(person, capsule(0.2, 0.36), shirt, 0, 1.17, 0).scale.z = 0.65;
+add(person, capsule(0.17, 0.06), jeans, 0, 0.9, 0).scale.z = 0.7;
+add(person, capsule(0.06, 0.06), skin, 0, 1.52, 0);
+add(person, ball(0.15), skin, 0, 1.68, 0).scale.y = 1.15;
+add(person, new THREE.SphereGeometry(0.163, 16, 12, 0, Math.PI * 2, 0, Math.PI * 0.42), hair, 0, 1.71, 0.005).scale.y = 1.12;
+add(person, ball(0.14), hair, 0, 1.69, 0.05);                 // Hinterkopf
+for (const x of [-0.055, 0.055]) add(person, ball(0.018), dark, x, 1.69, -0.14);
+add(person, ball(0.025), skin, 0, 1.65, -0.15);               // Nase
+add(person, new THREE.BoxGeometry(0.06, 0.012, 0.01), dark, 0, 1.59, -0.135);
+for (const x of [-0.15, 0.15]) add(person, ball(0.035), skin, x, 1.68, 0);
+// Arme und Beine hängen an Gelenken, damit sie schwingen können
+const limbs = [];
+for (const side of [-1, 1]) {
+  const arm = new THREE.Group(); arm.position.set(side * 0.27, 1.38, 0); person.add(arm);
+  add(arm, capsule(0.065, 0.2), shirt, 0, -0.12, 0);
+  add(arm, capsule(0.048, 0.28), skin, 0, -0.43, 0);
+  add(arm, ball(0.06), skin, 0, -0.64, 0);
+  const leg = new THREE.Group(); leg.position.set(side * 0.11, 0.88, 0); person.add(leg);
+  add(leg, capsule(0.085, 0.62), jeans, 0, -0.39, 0);
+  add(leg, new THREE.BoxGeometry(0.15, 0.1, 0.28), shoe, 0, -0.83, -0.05);
+  limbs.push([arm, -side], [leg, side]);
+}
+let step = 0;
+part(car, 1.9, 0.6, 4, 0xc4281c, 0, 0.7, 0);
+part(car, 1.7, 0.6, 2, 0x9fc4dd, 0, 1.3, 0.3);
+for (const x of [-0.95, 0.95]) for (const z of [-1.4, 1.4]) part(car, 0.3, 0.7, 0.7, 0x222222, x, 0.35, z);
+car.visible = false;
+scene.add(person, car);
+const pos = new THREE.Vector3();
+let driving = false;
+addEventListener('keydown', e => {
+  if (e.code === 'KeyE' && !e.repeat) { driving = !driving; car.visible = driving; person.visible = !driving; }
+});
 camera.rotation.order = 'YXZ';
 const clock = new THREE.Clock();
 
 renderer.setAnimationLoop(() => {
   const dt = Math.min(clock.getDelta(), 0.05);
-  const speed = (keys.ShiftLeft ? 14 : 5) * dt;
+  const speed = (driving ? (keys.ShiftLeft ? 30 : 15) : (keys.ShiftLeft ? 10 : 4)) * dt;
   const f = (keys.KeyW ? 1 : 0) - (keys.KeyS ? 1 : 0);
   const s = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0);
   const dx = (-Math.sin(yaw) * f + Math.cos(yaw) * s) * speed;
   const dz = (-Math.cos(yaw) * f - Math.sin(yaw) * s) * speed;
-  const p = camera.position;
+  const p = pos;
   const stuck = blocked(p.x, p.z);   // falls man in einem Haus startet: rauslassen
   if (stuck || !blocked(p.x + dx, p.z)) p.x += dx;
   if (stuck || !blocked(p.x, p.z + dz)) p.z += dz;
-  camera.rotation.set(pitch, yaw, 0);
+  const moving = !driving && (f || s);
+  if (moving) step += dt * (keys.ShiftLeft ? 13 : 8);
+  for (const [limb, dir] of limbs) limb.rotation.x = moving ? Math.sin(step) * 0.6 * dir : 0;
+  const avatar = driving ? car : person;
+  avatar.position.copy(pos);
+  if (keys.Space && jumpY === 0 && !driving) jumpSpeed = 5;
+  jumpSpeed -= 14 * dt;
+  jumpY = Math.max(0, jumpY + jumpSpeed * dt);
+  if (jumpY === 0) jumpSpeed = 0;
+  avatar.position.y = driving ? 0 : jumpY;
+  sun.position.set(pos.x + 60, 110, pos.z + 40);
+  sun.target.position.copy(pos);
+  drawMap();
+  if (f || s) avatar.rotation.y = Math.atan2(-dx, -dz);
+  const dist = driving ? 11 : 5;
+  camera.position.set(pos.x + Math.sin(yaw) * dist, Math.max(1, 2.8 - pitch * dist), pos.z + Math.cos(yaw) * dist);
+  camera.rotation.set(pitch - 0.15, yaw, 0);
   renderer.render(scene, camera);
 });
 
+enableShadows();
 load();
 </script>
 </body>
