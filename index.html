@@ -40,12 +40,16 @@
     <button id="resume">▶ Weiterspielen</button>
     <button id="travel">Zum nächsten Ort springen</button>
     <button id="ride">Auto an oder aus</button>
-    <button id="mapsize">Karte groß oder klein</button>
+    <button id="mapsize">Stadtplan öffnen</button>
     <button id="photo">Foto speichern</button>
     <button id="outfit">Pulli-Farbe wechseln</button>
     <button id="help">Steuerung</button>
   </div>
   <p id="note"></p>
+</dialog>
+<dialog id="bigmap" style="width:auto;max-width:96vw;padding:10px;text-align:center">
+  <div>Klick auf die Karte, um dorthin zu springen. Esc schließt.</div>
+  <canvas id="bigcanvas" width="1600" height="890" style="width:min(92vw,150vh);cursor:crosshair;background:#dfe5cf"></canvas>
 </dialog>
 <script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
 <script>
@@ -252,8 +256,10 @@ const box = new THREE.BoxGeometry(1, 1, 1), longBox = new THREE.BoxGeometry(1, 1
 const trunk = new THREE.CylinderGeometry(0.2, 0.3, 2), crown = new THREE.SphereGeometry(1.6, 8, 6);
 const bark = lambert(0x6b4a35), leaves = lambert(0x4f7a3a);
 
+const lines = [];   // Straßen, Gleise und Wasser für die große Karte
 function ribbon(el, width, y, mat) {
   const pts = el.geometry.map(toXZ);
+  lines.push({ pts, width, water: mat === waterMat });
   for (let i = 1; i < pts.length; i++) {
     const [ax, az] = pts[i - 1], [bx, bz] = pts[i];
     const m = new THREE.Mesh(longBox, mat);
@@ -645,11 +651,7 @@ on('ride', () => {
   driving = !driving; car.visible = driving; person.visible = !driving;
   note.textContent = driving ? 'Du sitzt im Auto.' : 'Du bist zu Fuß.';
 });
-on('mapsize', () => {
-  const m = document.getElementById('map');
-  m.style.width = m.style.width === '360px' ? '180px' : '360px';
-  menu.close();
-});
+on('mapsize', () => { menu.close(); miniMap.onclick(); });
 on('photo', () => {
   renderer.render(scene, camera);
   const a = document.createElement('a');
@@ -662,6 +664,45 @@ const shirts = [0x2d4f8a, 0x2f5a3d, 0x9b3d2a, 0x222222, 0xd9a227];
 let outfit = 0;
 on('outfit', () => { shirt.color.setHex(shirts[++outfit % shirts.length]); note.textContent = 'Neuer Pulli angezogen.'; });
 on('help', () => note.textContent = 'WASD laufen, Umschalt rennen, Leertaste springen, E Auto, Maus ziehen umsehen.');
+
+const bigmap = document.getElementById('bigmap'), big = document.getElementById('bigcanvas');
+const miniMap = document.getElementById('map');
+const [west, north] = toXZ({ lat: 48.7520, lon: 9.2760 }), [east, south] = toXZ({ lat: 48.7320, lon: 9.3300 });
+const scaleX = big.width / (east - west), scaleZ = big.height / (south - north);
+const px = x => (x - west) * scaleX, pz = z => (z - north) * scaleZ;
+
+function drawBigMap() {
+  const g = big.getContext('2d');
+  g.clearRect(0, 0, big.width, big.height);
+  g.fillStyle = '#b9a08e';
+  for (const poly of footprints) {
+    g.beginPath(); poly.forEach(([x, z]) => g.lineTo(px(x), pz(z))); g.fill();
+  }
+  for (const l of lines) {
+    g.strokeStyle = l.water ? '#6fa0c8' : '#ffffff';
+    g.lineWidth = Math.max(1, l.width * scaleX);
+    g.beginPath(); l.pts.forEach(([x, z]) => g.lineTo(px(x), pz(z))); g.stroke();
+  }
+  g.fillStyle = '#2a1c16'; g.font = '16px Georgia'; g.textAlign = 'center';
+  const done = new Set();
+  for (const [x, z, n] of names)
+    if (/platz|markt|burg|kirche/i.test(n) && !done.has(n)) { done.add(n); g.fillText(n, px(x), pz(z)); }
+  g.fillStyle = '#d6321b'; g.strokeStyle = '#fff'; g.lineWidth = 4;
+  g.beginPath(); g.arc(px(pos.x), pz(pos.z), 11, 0, Math.PI * 2); g.fill(); g.stroke();
+  g.fillText('Du bist hier', px(pos.x), pz(pos.z) - 18);
+}
+miniMap.style.cursor = 'pointer';
+miniMap.onclick = () => {
+  for (const k in keys) keys[k] = false;
+  bigmap.showModal();
+  drawBigMap();
+};
+big.onclick = e => {
+  const r = big.getBoundingClientRect();
+  pos.x = west + (e.clientX - r.left) / r.width * (east - west);
+  pos.z = north + (e.clientY - r.top) / r.height * (south - north);
+  bigmap.close();
+};
 
 load();
 </script>
